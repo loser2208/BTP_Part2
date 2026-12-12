@@ -1,0 +1,605 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[scaled=0.95]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage[table]{xcolor}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage[explicit]{titlesec}
+\usepackage[most]{tcolorbox}
+\usepackage{hyperref}
+\definecolor{secgreen}{HTML}{1FB57E}
+\definecolor{subgreen}{HTML}{14A06C}
+\definecolor{hdrblue}{HTML}{2A6FB5}
+\hypersetup{colorlinks=true, linkcolor=hdrblue, urlcolor=hdrblue}
+\titleformat{\section}{\normalfont\Large\bfseries\color{white}}{}{0pt}
+  {\colorbox{secgreen}{\parbox{\dimexpr\textwidth-2\fboxsep}{\strut\thesection\quad #1}}}
+\titleformat{\subsection}{\normalfont\large\bfseries\color{white}}{}{0pt}
+  {\colorbox{subgreen}{\parbox{\dimexpr0.75\textwidth-2\fboxsep}{\strut\thesubsection\quad #1}}}
+\titleformat{name=\section,numberless}{\normalfont\Large\bfseries\color{white}}{}{0pt}
+  {\colorbox{secgreen}{\parbox{\dimexpr\textwidth-2\fboxsep}{\strut #1}}}
+\titleformat{name=\subsection,numberless}{\normalfont\large\bfseries\color{white}}{}{0pt}
+  {\colorbox{subgreen}{\parbox{\dimexpr0.75\textwidth-2\fboxsep}{\strut #1}}}
+\titlespacing*{\section}{0pt}{14pt}{8pt}
+\titlespacing*{\subsection}{0pt}{10pt}{6pt}
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\color{hdrblue}\bfseries Autonomous Drone Tracking}
+\rhead{\color{hdrblue}\bfseries BTP Report}
+\cfoot{\thepage}
+\captionsetup{font=small}
+\setlist{itemsep=2pt, topsep=4pt}
+\newcommand{\code}[1]{\texttt{#1}}
+\sloppy
+
+\begin{document}
+
+%============================================================================= title
+\begin{titlepage}
+\centering
+\vspace*{3cm}
+{\Huge\bfseries Autonomous Target Drone Tracking\\[6pt] in Presence of Obstacles\par}
+\vspace{1cm}
+{\Large BTP (B.Tech Project) Report\par}
+\vspace{0.4cm}
+{\large Part 1: Simulation (v3) \quad|\quad Part 2: Hardware (PX4 + ROS 2)\\[4pt] Part 3: Target-Drone Detector\par}
+\vspace{2cm}
+{\large\bfseries Team Members\par}
+\vspace{0.4cm}
+\begin{tabular}{ll}
+Shivam Gupta & 2023101062\\
+Khwaish Garg & 2023101117\\
+Kushal Mangla & 2023101026\\
+Hiten Garg & 2023101116\\
+\end{tabular}
+\vspace{0.6cm}
+
+\texttt{\{shivam.gupta, khwaish.garg, kushal.mangla, hiten.garg\}@students.iiit.ac.in}
+\vfill
+{\large International Institute of Information Technology, Hyderabad\par}
+{\large December 2026\par}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+%============================================================================= 1
+\section{Problem Statement}
+The objective of this project is to develop an autonomous quadcopter system in which a \emph{chaser} drone detects, localises and follows a \emph{target} drone in the presence of static obstacles (trees, buildings), using only its own sensors. The system must:
+\begin{enumerate}
+  \item Detect the target in the onboard camera image and estimate its 3-D position.
+  \item Track the target with a state estimator that never sees ground truth.
+  \item Pursue the target at a fixed stand-off distance, keep it in view, and recover it when it is lost.
+  \item Avoid obstacles and respect the vehicle's physical limits.
+  \item Run on real hardware: a PX4 flight controller with a companion computer.
+\end{enumerate}
+Part 1 rebuilds the BTP-1 simulator (v2) into an audited, measured simulator (v3) in which no ground truth enters the control loop. Part 2 moves the same pipeline onto the hardware stack: a ROS 2 package (\code{drone\_chase}) that runs on a Jetson Orin Nano companion computer and commands a PX4 (Pixhawk) flight controller in offboard mode. Part 3 builds and evaluates the learned detector that replaces the simulator's colour mask on the real drone.
+
+%============================================================================= 2
+\section{Objectives}
+\begin{itemize}
+  \item Audit the BTP-1 code and remove every ground-truth input from the perception-to-control loop.
+  \item Build a camera-only pipeline: detector $\rightarrow$ pinhole localisation $\rightarrow$ Kalman filter $\rightarrow$ guidance $\rightarrow$ controller.
+  \item Verify the geometry against PyBullet's own projection maths and measure the real detection range.
+  \item Benchmark v2 and v3 on the same target path across target speeds, city layouts and ablations.
+  \item Design the BTP-2 hardware system: sensors, companion computer, PX4 interface.
+  \item Implement it as a ROS 2 package with latency compensation, recovery behaviour and safety limits, and test it in closed loop.
+  \item Collect real flight/sensor data and an image dataset of the target drone for the detector.
+  \item Build the detector training pipeline (data, labelling, leak-free splits, training, evaluation, export) and train and evaluate a YOLOv8n drone detector.
+\end{itemize}
+
+%============================================================================= 3
+\section{Literature Reading and Inferences}
+\subsection{Drone Detection}
+YOLO-based detectors (v5 through v12) were evaluated for UAV detection at varying distances. YOLOv8 gave the best trade-off between speed and accuracy, and YOLOv8n is light enough for real-time inference on a Jetson with TensorRT. All detectors degrade with distance because a distant drone covers only a few pixels; a camera with a long focal length in pixels matters as much as the network.
+
+\subsection{State Estimation Under Latency}
+A camera pipeline (exposure, transfer, inference, transport) delays every measurement by tens to hundreds of milliseconds. Applying a measurement at its arrival time makes a moving target appear where it was, not where it is. The standard remedy is to stamp each frame with its capture time, back-project it with the vehicle's pose at that time, update the filter at that time, and predict forward to the present for control. Out-of-sequence measurements can be handled by re-filtering from a stored state.
+
+\subsection{Guidance for Pursuit}
+Pure pursuit (aim at the target's current position) lags a manoeuvring target. Lead pursuit aims at a short-horizon prediction of the target's position, cutting corners and reducing stand-off error. When the target out-accelerates the chaser, no controller can hold a fixed stand-off; the achievable performance is bounded by the chaser's tilt-limited acceleration $a_{\max} = g\sin\theta_{\max}$.
+
+\subsection{Key References}
+\begin{enumerate}
+  \item Panerati, J. et al., ``Learning to Fly -- a Gym Environment with PyBullet Physics for Reinforcement Learning of Multi-agent Quadcopter Control,'' 2021.
+  \item Bar-Shalom, Y., Li, X.-R., Kirubarajan, T., \emph{Estimation with Applications to Tracking and Navigation}, Wiley, 2001.
+  \item Jocher, G. et al., \emph{Ultralytics YOLOv8}, 2023.
+  \item PX4 Autopilot User Guide: Offboard mode and ROS 2 (uXRCE-DDS) interface.
+  \item Xu, W. et al., ``FAST-LIO2: Fast Direct LiDAR-Inertial Odometry,'' IEEE T-RO, 2022.
+\end{enumerate}
+
+%============================================================================= 4
+\section{Major Problems Faced: Auditing the BTP-1 Code}
+A line-by-line review of the v2 code (\code{drone\_tracker\_mpc.py}, the tracker that \code{bench\_v2.py} runs), with its geometry checked against PyBullet's own projection matrices, exposed the problems below that the BTP-1 runs could not reveal.
+
+\begin{table}[H]\centering\small
+\begin{tabularx}{\textwidth}{XX}\toprule
+\textbf{What v2 did} & \textbf{Consequence} \\\midrule
+Target EKF fed PyBullet's true target position (plus Gaussian noise) whenever the line-of-sight ray was clear, not the camera & Tracking looked better than the sensors allow \\
+Camera FOV of 70$^\circ$ used as horizontal when building the intrinsics; PyBullet's \code{computeProjectionMatrixFOV} takes the \emph{vertical} FOV & Every pixel angle was wrong \\
+Camera-based position: bearing from the blob, range from apparent size, with these wrong intrinsics & Large position errors (8 m Kalman RMS when the EKF is fed v2's own camera, Section~6.4) \\
+Collision damping force pushed toward the obstacle\textsuperscript{*} & Hidden only because avoidance never fired at 8 m \\
+Q-learning: actions overwritten and the next state never used in the update\textsuperscript{*} & The agent could not learn anything \\\bottomrule
+\end{tabularx}
+\caption{Problems found in the v2 code. \textsuperscript{*}These two were found in an earlier v2 variant that is not part of this repository; their fixes are documented in \code{v3.py} (\code{avoidance\_accel}, \code{QLearner}).}
+\end{table}
+
+\subsection{Ground Truth in the Filter}
+Because the filter received the true position, its low error (about 5 cm) said nothing about perception. When v2's filter is instead fed v2's own camera, its error grows to about 8 m (Section~6.4).
+
+\subsection{Field of View and Back-Projection}
+\code{computeProjectionMatrixFOV} takes the vertical field of view. For the v3 camera ($320\times240$), a $106^\circ$ horizontal FOV corresponds to $89.7^\circ$ vertical and a focal length $f = 160/\tan 53^\circ \approx 120.6$~px; \code{v3.py} converts the horizontal FOV it is given before calling PyBullet. v3 back-projects with the true pinhole model and converts the depth buffer to z-depth (not range).
+
+\subsection{Corrections to the BTP-1 Report}
+\begin{itemize}
+  \item The reliable on-axis detection range of the simulated camera is 7~m (no detections at 8~m), not 15--18~m (measured, Section~6.1).
+  \item Building occlusion at 8~m altitude is impossible: all roofs are $\le 6.55$~m.
+  \item The Kalman filter used ground truth, not the camera.
+  \item The camera's 70$^\circ$ FOV is PyBullet's vertical FOV, not the horizontal one.
+\end{itemize}
+
+%============================================================================= 5
+\section{Pipeline for Part 1: the v3 Simulator}
+\subsection{System Architecture}
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{fig/fig1_architecture.png}
+\caption{v3 architecture. The simulated world (PyBullet, 240 Hz) renders camera images; the chaser autonomy (80 Hz) turns them into forces and gimbal commands. The target's true position is read only by the metrics logger.}
+\end{figure}
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lll}\toprule
+\textbf{Module} & \textbf{Rate} & \textbf{Implementation} \\\midrule
+PyBullet physics (target scripted, chaser point mass) & 240 Hz & \code{World} \\
+Camera render, $320\times240$ RGB + depth & 80 Hz & \code{Camera} \\
+Detector, localisation, Kalman filter & 80 Hz & \code{Detector}, \code{localize}, \code{KalmanCV} \\
+Commander, gain scheduler, avoidance & 80 Hz & \code{Commander}, \code{schedule}, \code{avoidance\_accel} \\
+PD controller (waypoint $\rightarrow$ force) & 240 Hz & \code{pd\_accel} + \code{safety\_filter} \\
+Metrics logger (only reader of ground truth) & 80 Hz & \code{MetricsLogger} \\\bottomrule
+\end{tabular}
+\caption{Multi-rate structure of \code{v3.py} (\code{physics\_hz} = 240, \code{autonomy\_hz} = 80; the PD law runs on every physics sub-step).}
+\end{table}
+
+\subsection{Simulated World}
+A seeded city (seed 42 by default) with \textbf{14 buildings} (roofs up to 6.55~m, a few with red roofs as deliberate colour distractors) and \textbf{20 trees}. The target is a visual-only red sphere (radius 0.15~m) on a scripted Lissajous path:
+\begin{equation}
+x(t) = A_x \sin(\omega k t),\quad y(t) = A_y \sin(2\omega k t),\quad z = h,\qquad A_x = 4\text{ m},\ A_y = 2\text{ m},\ \omega = \tfrac{2\pi}{27.5\text{ s}}
+\end{equation}
+where $k$ is the speed multiplier and $h = 8$~m by default. The target's peak acceleration is 0.4~m/s$^2$ at $1\times$ and 28.4~m/s$^2$ at $8\times$. The chaser is a 1~kg point mass driven by forces, with horizontal acceleration limited to $g\sin 28^\circ = 4.6$~m/s$^2$.
+
+\subsection{Camera and Detector}
+The gimbal camera hangs 30~cm below the chaser and renders $320\times240$ RGB and depth with a $106^\circ$ horizontal FOV. Noise is added at render time: 0.5~px on the blob centre and 2\% per-pixel depth noise. The detector thresholds red in HSV (two hue bands), labels connected components (minimum 16~px), takes the blob centre and the median depth over the blob. With the segmentation mask available (``oracle''), the HSV mask is combined with PyBullet's segmentation of the target; without it, each red blob must have the right size for the target at its own depth,
+\begin{equation}
+0.25 \le \frac{A_{\text{blob}}}{\pi (f r / z)^2} \le 2.5,
+\end{equation}
+and the candidate nearest the filter's predicted pixel wins, which rejects roofs and specks.
+
+\subsection{Localisation: Pixel to 3-D Point}
+The blob centre $(u,v)$ is back-projected with the pose at which the image was rendered:
+\begin{equation}
+\mathbf{r}_c = \begin{bmatrix} (u-c_x)/f \\ (v-c_y)/f \\ 1\end{bmatrix},\qquad
+\rho = z_{\text{med}}\,\|\mathbf{r}_c\| + \frac{r}{\sqrt 2},\qquad
+\mathbf{p}_w = \mathbf{e} + R_{wc}\,\frac{\mathbf{r}_c}{\|\mathbf{r}_c\|}\,\rho
+\end{equation}
+The term $r/\sqrt2$ is the ``centre fix'': the median depth over a sphere's visible disc lies $r/\sqrt2$ in front of its centre.
+
+\subsection{Kalman Filter}
+A constant-velocity filter on $[\mathbf{p},\mathbf{v}]$ with discrete white-noise-acceleration process noise ($q = 6$~m$^2$/s$^3$). The measurement covariance is sensor-shaped: depth noise along the viewing ray and pixel noise across it,
+\begin{equation}
+R = U\,\mathrm{diag}\!\left(\sigma_\parallel^2, \sigma_\perp^2, \sigma_\perp^2\right) U^\top,\qquad \sigma_\parallel = 0.02\rho + 0.01,\qquad \sigma_\perp = \rho\,\sigma_{px}/f + 0.005,\quad \sigma_{px} = 1\text{ px}
+\end{equation}
+Innovations with NIS $> 11.34$ (99\%, 3 dof) are rejected; eight consecutive rejections re-initialise the filter. After 0.5~s without an update the velocity decays with a 2~s time constant.
+
+\subsection{Commander and Recovery}
+\begin{itemize}
+  \item \textbf{Tracking:} lead pursuit with a 0.3~s lead sets the approach direction; the stand-off of 2.5~m is held from the current estimate; the gimbal points at the target.
+  \item \textbf{Kalman predict} (no accepted measurement for $> 0.1$~s): follow the filter's prediction for 1~s.
+  \item \textbf{Exit heuristic} (2~s): fly to where the target would emerge on its last heading (capped at 5~m) and climb at least 1~m above the roofs.
+  \item \textbf{Scan:} hover and sweep the gimbal through $360^\circ$ at $90^\circ$/s with a slow pitch nod until the target is re-acquired.
+\end{itemize}
+
+\subsection{Gain Scheduler, Avoidance and PD Control}
+The velocity limit grows with the estimated range ($v_{\max} = 4 + 3(\hat\rho - 2.5)$~m/s, between 4 and 15~m/s). A repulsive acceleration (gain 3, at most 6~m/s$^2$) pushes the chaser away from obstacles within 2~m (sign fixed), and a safety filter removes any command component toward an obstacle closer than 0.8~m. The PD law ($k_p = 2.5$, $k_d = 4$) converts the waypoint into an acceleration with velocity feed-forward, then applies the tilt limit.
+
+\subsection{Q-Learning and Tooling}
+Optional tabular Q-learning (\code{--qlearn}) nudges the waypoint while the target is lost; all five state values are live and each update uses the next state. The simulator runs headless or with a GUI, exposes a Gymnasium environment (\code{ChaseEnv}), and writes a CSV log, a JSON summary and plots per run. Diagnostics: \code{--diag-range} (detection range and reconstruction error) and \code{--diag-self-occlusion}. \code{test\_v3.py} (28 tests) checks the pinhole model against PyBullet's matrices, the depth linearisation, reconstruction error, the Kalman gate, the avoidance sign and the Q-learning transitions.
+
+%============================================================================= 6
+\section{Results and Analysis (Simulation)}
+All runs are 100 simulated seconds on the same Lissajous path, city seed 42, altitude 8~m, unless noted. Tables~4--6 are the stored outputs of \code{bench\_v3.py} and \code{bench\_v2.py} (\code{docs/v3\_results}, \code{docs/v2\_results}).
+
+\subsection{Diagnostics}
+\begin{table}[H]\centering\small
+\begin{tabular}{ll}\toprule
+\textbf{Measurement} & \textbf{Result} \\\midrule
+Reconstruction error, 1--10 m, three bearings ($0^\circ$, $+30^\circ$, $-45^\circ$) & 0.8--8.0 cm \\
+Reliable on-axis detection range & 7 m (none at 8 m) \\
+Off-axis detection range ($+30^\circ$ / $-45^\circ$) & 9 m / 10 m (largest distance tested) \\
+Self-occlusion, $360^\circ$ sweep within gimbal limits (pitch $-75^\circ$ to $+20^\circ$) & 0 px \\
+Mean NIS ($1\times$ / $8\times$) & 0.29 / 1.27 (filter is conservative) \\\bottomrule
+\end{tabular}
+\caption{v3 range, geometry and consistency diagnostics (\code{v3.py --diag-range}, \code{--diag-self-occlusion}; NIS from the benchmark).}
+\end{table}
+
+\subsection{Speed Sweep}
+\begin{table}[H]\centering\small
+\begin{tabular}{lccccc}\toprule
+\textbf{Speed} & \textbf{Visible} & \textbf{Stand-off RMS} & \textbf{KF RMS} & \textbf{Losses} & \textbf{Target peak accel} \\\midrule
+$1\times$ & 100.0\% & 0.024 m & 0.020 m & 0 & 0.4 m/s$^2$ \\
+$2\times$ & 100.0\% & 0.104 m & 0.027 m & 0 & 1.8 m/s$^2$ \\
+$3\times$ & 100.0\% & 0.223 m & 0.036 m & 0 & 4.0 m/s$^2$ \\
+$4\times$ & 100.0\% & 0.361 m & 0.046 m & 0 & 7.1 m/s$^2$ \\
+$6\times$ & 99.9\% & 2.044 m & 0.081 m & 0 & 16.0 m/s$^2$ \\
+$8\times$ & 98.6\% & 2.025 m & 0.402 m & 1 (1.75 s) & 28.4 m/s$^2$ \\\bottomrule
+\end{tabular}
+\caption{v3 performance against target speed. The chaser's acceleration limit is 4.6 m/s$^2$.}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{fig/fig2_envelope.png}
+\caption{Performance envelope. Left: the target's peak acceleration against the chaser's 4.6 m/s$^2$ limit. Right: the target stays in view $\ge 98.6\%$ of the time at every speed.}
+\end{figure}
+
+\noindent\textbf{Key observations:}
+\begin{itemize}
+  \item Up to $4\times$, where the target already out-accelerates the chaser, the target is never lost.
+  \item At $6$--$8\times$ the target reverses faster than any 4.6 m/s$^2$ chaser can follow; the chaser circles the middle of the path and the separation swings widely. The limit is set by physics, not software: the target remains in view and the filter stays bounded (0.4~m).
+\end{itemize}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{fig/fig3_speed1.png}
+\caption{A $1\times$ run: true and estimated separation (top), commander state (middle), Kalman error (bottom) and the top-down paths through the city (right).}
+\end{figure}
+
+\subsection{Robustness and Ablations}
+\begin{table}[H]\centering\small
+\begin{tabularx}{\textwidth}{lcccX}\toprule
+\textbf{Experiment} & \textbf{Visible} & \textbf{Stand-off RMS} & \textbf{KF RMS} & \textbf{What it shows} \\\midrule
+5 city layouts, $4\times$ & 100.0\% & 0.361 m & 0.046 m & Consistent; at 8 m buildings never interact \\
+Lead pursuit off, $4\times$ & 99.3\% & 1.157 m & 0.048 m & Lead cuts RMS by $3\times$, adds a $-0.2$ m bias \\
+No segmentation oracle, $1\times$ & 100.0\% & 0.024 m & 0.020 m & HSV with size check matches the oracle \\
+No segmentation oracle, $4\times$ & 100.0\% & 0.361 m & 0.046 m & Red roofs no longer hijack the filter \\
+Low altitude 5 m, $2\times$ & 62.3\% & 2.692 m & 1.742 m & 15 losses, all re-acquired (2.5 s mean), 0 collisions \\
+Same + Q-learning (untrained) & 62.7\% & 2.683 m & 1.725 m & No effect without training \\\bottomrule
+\end{tabularx}
+\caption{Ablations and robustness runs.}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{fig/fig4_lowalt.png}
+\caption{Low altitude (5 m), $2\times$, city seed 1. A building hides the target once per lap; each loss runs the full chain predict $\rightarrow$ exit heuristic $\rightarrow$ scan $\rightarrow$ re-acquire.}
+\end{figure}
+
+\subsection{v2 versus v3}
+\code{bench\_v2.py} runs the legacy tracker (\code{drone\_tracker\_mpc.py}, classes unmodified) headless on the same path. Above $2\times$ the v2 Crazyflie target can no longer fly the path, so those runs are excluded.
+\begin{table}[H]\centering\small
+\begin{tabular}{lccc}\toprule
+\textbf{$1\times$ speed} & \textbf{Visible} & \textbf{Stand-off RMS} & \textbf{KF RMS} \\\midrule
+v2 as written (KF fed ground truth) & 17.9\% & 0.432 m & 0.048 m \\
+v2, KF fed its own camera & 3.1\% & 3.344 m & 8.028 m \\
+v3 (camera only) & 100.0\% & 0.024 m & 0.020 m \\\bottomrule
+\end{tabular}
+\caption{Head-to-head at $1\times$.}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{fig/fig5_v2v3.png}
+\caption{v2 and v3 against target speed (valid v2 runs only). v2's low Kalman error exists only because its filter was fed ground truth.}
+\end{figure}
+
+%============================================================================= 7
+\section{Codebase Summary}
+\begin{table}[H]\centering\small
+\begin{tabularx}{\textwidth}{lX}\toprule
+\textbf{File} & \textbf{Purpose} \\\midrule
+\code{v3.py} & v3 simulator: world, camera, detector, localisation, Kalman filter, commander, Q-learning, scheduler, avoidance, PD control, metrics, Gymnasium API, diagnostics \\
+\code{test\_v3.py} & 28 tests (geometry vs.\ PyBullet, filter, guidance, Q-learning, end-to-end) \\
+\code{bench\_v3.py} / \code{bench\_v2.py} & Benchmark sweeps for v3 and the legacy v2 tracker \\
+\code{drone\_chase/} & BTP-2 ROS 2 package for PX4 (Section~8.5); 25 tests (19 for tracking, fusion, guidance and the latency bench, 6 for session loading and the training tools) \\
+\code{drone\_chase/training/} & Detector training pipeline (Part 3): 7 scripts, the Colab notebook, \code{BTP\_detector\_kaggle.ipynb} (Section~10) and \code{run\_public.py} (the public-data run of Section~11) \\
+\code{drone\_tracker\_mpc.py} & Legacy BTP-1 MPC tracker (v2, kept for reference) \\
+\code{drone\_tracker\_aruco.py} & Legacy BTP-1 ArUco-marker tracker (kept for reference) \\
+\code{docs/} & Benchmark tables and figures \\\bottomrule
+\end{tabularx}
+\end{table}
+Dependencies: \code{pybullet}, \code{numpy}, \code{opencv-python}, \code{matplotlib}, \code{gymnasium} (optional), \code{pytest}; for the hardware package additionally ROS 2, \code{px4\_msgs}, \code{vision\_msgs}, \code{cv\_bridge} and \code{ultralytics}.
+
+%============================================================================= 8
+\section{Part 2: Hardware Implementation}
+\subsection{Problem Statement}
+Part 2 moves the v3 pipeline onto a real quadrotor. The simulator's shortcuts must be replaced by real components: a learned detector instead of a colour mask, a depth sensor instead of a rendered depth image, PX4's state estimate instead of PyBullet's, velocity setpoints instead of forces, and explicit handling of latency and safety.
+
+\subsection{Hardware Platform and Sensor Suite}
+\begin{table}[H]\centering\small
+\begin{tabularx}{\textwidth}{llX}\toprule
+\textbf{Component} & \textbf{Role} & \textbf{Key numbers} \\\midrule
+RGB camera & Finds the target, gives its direction & Global shutter, $\approx 90^\circ$ wide, 1280 px $\Rightarrow f \approx 640$ px: a 0.5 m drone is $\approx 20$ px at 16 m (the sim camera had $f = 120.6$ px, hence its 7 m on-axis range) \\
+RGB-D camera & Range to the target today & Short-range tests; stereo depth error grows with distance$^2$ \\
+3-D LiDAR (Livox Mid-360) & Range, obstacles, own odometry (planned) & $360^\circ\times59^\circ$, 10 Hz, 200 k points/s, 40 m range \\
+Jetson Orin Nano & Companion computer, ROS 2 & YOLOv8n with TensorRT; runs \code{drone\_chase} \\
+Pixhawk (PX4) & Flight control, EKF2 & IMU, barometer, magnetometer, GPS; offboard control over uXRCE-DDS \\
+Safety pilot & RC override and mode switch & Always able to take over \\\bottomrule
+\end{tabularx}
+\caption{BTP-2 hardware platform.}
+\end{table}
+
+\subsection{System Architecture}
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{fig/fig6_hw_arch.png}
+\caption{BTP-2 system architecture. Solid: implemented in \code{drone\_chase} (with RGB-D depth today). Dashed: planned LiDAR integration.}
+\end{figure}
+
+\subsection{Camera--Depth Fusion}
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{fig/fig7_fusion.png}
+\caption{Fusion pipeline: the camera finds the drone, the depth sensor ranges it.}
+\end{figure}
+For each YOLO box of width $w_{px}$, a size prior gives a range from the known target width $W$ (0.5~m by default, parameter \code{target\_width}):
+\begin{equation}
+z_S = \frac{f W}{w_{px}},\qquad \sigma_S = z_S\sqrt{(0.15)^2 + (\sigma_{box}/w_{px})^2},\quad \sigma_{box} = 2\text{ px}
+\end{equation}
+The depth in the box is the 30th percentile of valid depths in the central 50\% of the box, $z_L$, from $n$ samples. The two are fused by inverse variance; with fewer than 15 samples only the size prior is used:
+\begin{equation}
+\hat z = \frac{z_L/\sigma_L^2 + z_S/\sigma_S^2}{1/\sigma_L^2 + 1/\sigma_S^2},\qquad \sigma_L = \left(0.02 + 0.004\,z_L^2\right)\Big/\sqrt{\max(1, n/15)}
+\end{equation}
+The depth patch sees the target's surface, so a centre offset (0.12~m along the ray) moves the estimate to the body centre. The box centre is back-projected to a 3-D point with a $3\times3$ covariance (range noise along the ray, pixel noise across it) and rotated into the world frame with the drone's own pose at the capture time $t_{cap}$, taken from an interpolating buffer of PX4 odometry.
+
+\subsection{The \texttt{drone\_chase} ROS 2 Package}
+\begin{table}[H]\centering\small
+\begin{tabularx}{\textwidth}{lX}\toprule
+\textbf{Node / module} & \textbf{Function} \\\midrule
+\code{detector\_node} & YOLOv8n (or a colour detector for the red sim target) on each image; publishes boxes with the image's capture time \\
+\code{tracker\_node} & Size prior + depth-in-box fusion, PX4 pose buffer, target Kalman filter; publishes the estimate predicted to now (50 Hz) \\
+\code{guidance\_node} & Lead pursuit, yaw toward the target, recovery FSM, geofence, speed and acceleration limits; streams PX4 offboard velocity + yaw setpoints at 50 Hz \\
+\code{kalman.py} & Updates at $t_{cap}$, predicts to now without changing the filter, $\chi^2$ gate (11.34), replays out-of-sequence frames \\
+\code{pose\_buffer.py} & Own pose at any past time (linear + slerp); PX4-to-ROS clock offset \\
+\code{fusion.py} & Size prior, depth in box, inverse-variance fusion (Section~8.4) \\
+\code{lidar.py} & Planned: deskew, LiDAR $\rightarrow$ image projection, points in box, obstacle speed cap \\
+\code{sim.py} & Closed-loop latency bench using the same tracker and guidance classes \\
+\code{replay.py} & Detector + fusion + Kalman filter on a recorded RGB-D session (Section~9.2) \\\bottomrule
+\end{tabularx}
+\caption{Contents of \code{drone\_chase}.}
+\end{table}
+Frames: PX4 publishes NED/FRD in microseconds; the package works in ENU/FLU in seconds and converts at the interface. A minimum-delay estimator maps PX4 sample timestamps onto the ROS clock.
+
+\subsection{Latency Compensation: Closed-Loop Results}
+The closed-loop bench (\code{python -m drone\_chase.sim --sweep}) runs the package's tracker and guidance against a PX4-like vehicle (first-order velocity response, $28^\circ$ tilt limit), a fixed forward $640\times360$ / $90^\circ$ camera at 30 Hz with YOLO-like box noise and 5\% misses, stereo-like depth noise, and camera-to-detection latency with 10 ms jitter. The table was re-run for this report and reproduced exactly.
+\begin{table}[H]\centering\small
+\begin{tabular}{lcccc}\toprule
+ & \multicolumn{2}{c}{\textbf{Compensated}} & \multicolumn{2}{c}{\textbf{Not compensated}} \\
+\textbf{Latency} & Stand-off RMS & Estimate RMS & Stand-off RMS & Estimate RMS \\\midrule
+50 ms & 0.117 m & 0.067 m & 0.107 m & 0.055 m \\
+100 ms & 0.159 m & 0.093 m & 0.117 m & 0.062 m \\
+150 ms & 0.193 m & 0.112 m & 0.138 m & 0.106 m \\
+200 ms & 0.187 m & 0.131 m & 0.358 m & 0.539 m \\
+250 ms & 0.206 m & 0.167 m & 0.438 m & 0.792 m \\\bottomrule
+\end{tabular}
+\caption{Closed loop, 60 s per run, stand-off 2.5 m.}
+\end{table}
+\begin{figure}[H]\centering
+\includegraphics[width=0.95\textwidth]{fig/fig8_latency.png}
+\caption{Without compensation the pipeline breaks down above about 150 ms; with it, stand-off error stays at 0.12--0.21 m up to 250 ms. On a faster target (15 s period) at 250 ms the uncompensated pipeline loses track (4.4 m RMS, target tracked 76\% of the time) while the compensated one holds 0.53 m.}
+\end{figure}
+
+\subsection{Data Collection and Image Dataset}
+\begin{tcolorbox}[colback=green!4,colframe=secgreen,title=Status]
+We have collected flight and sensor data with the hardware setup, and we have gathered images of the target drone for training and validating the detector. The detector results in Section~11 were obtained on public data; fine-tuning on this dataset is the next step.
+\end{tcolorbox}
+The data serves three purposes:
+\begin{itemize}
+  \item \textbf{Detector training:} the recordings (\code{session\_*} folders with \code{rgb/}, \code{depth/}, \code{meta/}) are turned into frames, pre-labelled, reviewed and split by \code{drone\_chase/training} (Section~9), then used to fine-tune YOLOv8n, since a stock COCO model does not reliably detect quadrotors.
+  \item \textbf{Calibration:} camera intrinsics, the camera-to-body mounting (\code{cam\_offset}, \code{cam\_pitch\_deg}) and depth-to-colour alignment.
+  \item \textbf{Tuning the estimator:} the recorded data sets the measurement noise of the fusion and the Kalman filter, and the real end-to-end latency (image stamp $\rightarrow$ setpoint).
+\end{itemize}
+
+\subsection{Safety}
+\begin{itemize}
+  \item The safety pilot arms the vehicle and switches to Offboard on the RC: \code{auto\_arm} and \code{auto\_offboard} default to false and are meant for simulation only.
+  \item Setpoints are clamped inside a geofence ($\pm50$~m horizontally, 1.5--30~m altitude, 1~m margin); outside it the drone is commanded straight back in at 1.5~m/s.
+  \item Velocity (2--8~m/s, scheduled with range), acceleration (4~m/s$^2$) and yaw-rate ($90^\circ$/s) limits on every setpoint.
+  \item If the target estimate is older than 5~s the drone continues the recovery behaviour; if there is no estimate at all it holds position.
+  \item Planned procedure: first flights tethered or at low speed with a stand-off of at least 3~m.
+\end{itemize}
+
+\subsection{Hardware-to-Software Deployment Plan}
+\begin{enumerate}
+  \item \textbf{Detector:} fine-tune YOLOv8n on the collected images (plus public data) with \code{drone\_chase/training} and export it to TensorRT on the Jetson. The pipeline is implemented and a first model was trained on public data (Part 3).
+  \item \textbf{SITL:} run \code{drone\_chase} in PX4 SITL with Gazebo (depth-camera quadrotor as chaser, second vehicle as target).
+  \item \textbf{Bench and tethered tests:} verify frames, timestamps, latency and setpoint streaming on the real vehicle.
+  \item \textbf{Flight tests:} low-speed pursuit outdoors with the safety pilot, comparing telemetry with the closed-loop bench.
+  \item \textbf{LiDAR integration:} replace RGB-D depth with Mid-360 points in the box, add the obstacle speed cap and LiDAR-inertial odometry for GPS-denied flight.
+\end{enumerate}
+
+%============================================================================= 9 (Part 3)
+\section{Part 3: Target-Drone Detector and Training Pipeline}
+The \code{detector\_node} must find the target drone in every RGB frame and hand a bounding box, stamped with the capture time, to the tracker; the size prior of Section~8.4 turns the box width into a range, so box accuracy feeds directly into localisation. The requirements are: class 0 is the target (\code{detector\_node} keeps only class 0); far-range drones cover only a few pixels; birds, the most common false alarm, get their own class; trees and buildings are labelled so classes are consistent across datasets; inference runs in real time on the Jetson (YOLOv8n, TensorRT); and frames from one video or recording never appear in both training and test data.
+
+\begin{table}[H]\centering\small
+\begin{tabular}{cll}\toprule
+\textbf{id} & \textbf{class} & \textbf{reason} \\\midrule
+0 & drone & the target (the tracker keeps class 0 only) \\
+1 & bird & most common false alarm for drone detectors \\
+2 & tree & obstacle / background \\
+3 & building & obstacle / background \\\bottomrule
+\end{tabular}
+\caption{Fixed class ids (\code{training/common.py}).}
+\end{table}
+
+\subsection{Pipeline and Scripts}
+All data is kept in YOLO format, one folder per source (\code{datasets/raw/<source>/\{images,labels\}}) with a \code{source.json} recording origin, licence and counts.
+\begin{figure}[H]\centering
+\begin{tikzpicture}[node distance=0.35cm and 0.45cm, every node/.style={font=\scriptsize},
+  box/.style={draw, rounded corners, align=center, minimum height=1.0cm, text width=2.75cm, fill=green!6},
+  arr/.style={-{Stealth}, thick}]
+\node[box] (pub) {\code{download\_public}\\ Drone-Net, Open Images, VOC/YOLO sets};
+\node[box, below=of pub] (own) {\code{sessions\_to\_frames}\\ RGB-D sessions $\rightarrow$ frames};
+\node[box, right=of pub] (al) {\code{auto\_label}\\ pre-labels + review queue};
+\node[box, right=of own] (syn) {\code{synth\_small\_drones}\\ 6--60 px drones};
+\node[box, right=of al, yshift=-0.7cm] (bd) {\code{build\_dataset}\\ group-wise splits, caps};
+\node[box, right=of bd] (tr) {\code{train}\\ train, evaluate, export};
+\node[box, below=of tr] (rp) {\code{replay}\\ detector + fusion + KF on a session};
+\draw[arr] (pub) -- (al); \draw[arr] (own) -- (al); \draw[arr] (own) -- (syn);
+\draw[arr] (al) -- (bd); \draw[arr] (syn) -- (bd); \draw[arr] (bd) -- (tr); \draw[arr] (tr) -- (rp);
+\end{tikzpicture}
+\caption{Detector training pipeline (\code{drone\_chase/training}).}
+\end{figure}
+
+\begin{table}[H]\centering\small
+\begin{tabularx}{\textwidth}{lX}\toprule
+\textbf{Script} & \textbf{What it does} \\\midrule
+\code{common.py} & Class list, name mapping from public datasets to the four ids, YOLO read/write helpers \\
+\code{download\_public.py} & Drone-Net (git), Open Images V7 via FiftyOne, Roboflow Universe, and any Pascal-VOC or YOLO folder (Det-Fly, DUT Anti-UAV, MAV-VID) $\rightarrow$ YOLO format with class names mapped \\
+\code{sessions\_to\_frames.py} & Sessions (\code{rgb/} or \code{videos/*.mp4}) $\rightarrow$ frames: every 5th frame by default; drops blurred frames (Laplacian variance $< 40$ at $320\times240$) and near-duplicates (mean absolute difference $< 2$ grey levels at $160\times120$); \code{frames.csv} links each frame to its depth image \\
+\code{auto\_label.py} & Pre-labels with a drone model and \code{yolov8n-oiv7.pt} (Open Images V7); \code{--merge} adds only missing classes to labelled sets; for own frames writes \code{review.csv} ranked by need for review (no drone, drone confidence $< 0.5$, several drones, box size inconsistent with depth) and annotated review images \\
+\code{synth\_small\_drones.py} & Cuts drones out (GrabCut), shrinks them to 6--60 px and pastes them onto real backgrounds (never the held-out session); training split only \\
+\code{build\_dataset.py} & Group-wise splits (10\% val, 10\% test): a public group is a file name without its trailing frame number, an own group is a block of 150 frames, \code{--holdout-own} makes one whole session the test set; background-only training images capped at 35\%; per-source caps; \code{--require-reviewed-own}; writes \code{data.yaml} and \code{stats.json} \\
+\code{train.py} & YOLOv8n from COCO weights; augmentation for small aerial targets (mosaic, scale 0.6, translate 0.1, rotation $5^\circ$, horizontal flip, HSV jitter, mixup 0.05, no vertical flip, cosine LR), default 960 px; test metrics per class, F1-optimal drone confidence, recall on drones below 3\% of the image side (IoU $\ge 0.3$); ONNX / TensorRT export \\
+\code{replay.py} (package) & Runs detector + fusion + Kalman filter on a recorded session $\rightarrow$ \code{replay.csv}, \code{summary.json} (detection rate, depth use, size-vs-depth range difference), annotated video \\\bottomrule
+\end{tabularx}
+\caption{Scripts of the training pipeline.}
+\end{table}
+
+\subsection{Consistent Labels and Human Review}
+A drone-only dataset such as Drone-Net shows trees and buildings without boxes for them; training on it as-is would teach the network that a tree is background in some images and an object in others. \code{auto\_label.py --merge} keeps the human drone boxes and adds tree, building and bird boxes predicted by \code{yolov8n-oiv7.pt}, only for classes the image has no boxes of. For the team's own frames the round-1 detector pre-labels drones; the reviewer corrects the boxes in CVAT, Label Studio or X-AnyLabeling (all read YOLO text files), starting from the top of \code{review.csv}, and a \code{REVIEWED} marker releases the folder for training. The replay (\code{python -m drone\_chase.replay <session> --model best.pt}) then checks the whole perception chain on a recorded session before flight.
+
+%============================================================================= 10
+\section{Cloud Training on Kaggle}
+Training at 960 px for about 60 epochs needs a GPU. \code{BTP\_detector\_kaggle.ipynb} runs the whole pipeline on Kaggle (GPU T4\,$\times$2):
+\begin{itemize}
+\item \textbf{Inputs found automatically:} the code, every \code{session\_*} folder, reviewed labels and the round-1 model are located under \code{/kaggle/input}; zips that Kaggle left packed are opened; sessions are read in place.
+\item \textbf{Two runs around the human review:} run 1 checks every session (colour/depth pairing, timestamps, intrinsics, depth units), downloads the public data, trains round 1 and pre-labels the team's frames, leaving \code{to\_review.zip} and \code{round1\_for\_run2.zip}. Run 2 imports the corrected labels (matched to frames by file name), adds synthetic small drones, trains round 2 with one session held out, scores the held-out session alone, replays it through the tracker and exports the model.
+\item \textbf{Both GPUs:} training uses DDP on both T4s, evaluation and export use one; if two-GPU training fails it retries on one.
+\item \textbf{Logs and report:} every command and its output go to \code{logs/pipeline.log}, step times to \code{logs/step\_times.json}; the last cell writes \code{REPORT.md} from the files the run produced.
+\end{itemize}
+The notebook was tested end to end (both runs) on a mock Kaggle file layout with synthetic sessions on CPU with one epoch: every step ran, a hand-corrected label reached the round-2 dataset, and the report, logs and results archive were written. Two-GPU training was not tested (no GPU available).
+
+%============================================================================= 11
+\section{Detector Experiment and Results}
+\subsection{Setup}
+The pipeline was run on public data: Drone-Net (2\,664 photographs of DJI drones with human-drawn boxes) was converted with \code{download\_public.py}, bird/tree/building boxes were added by \code{auto\_label.py --merge}, and \code{build\_dataset.py} produced group-wise splits. Training used the augmentation of \code{train.py} on a 2-core CPU with a fixed wall-clock budget (\code{run\_public.py}).
+
+\begin{table}[H]\centering\small
+\begin{tabular}{lrrrrr}\toprule
+\textbf{Split} & \textbf{Images} & \textbf{drone} & \textbf{bird} & \textbf{tree} & \textbf{building} \\\midrule
+train & 2\,107 & 2\,107 & 10 & 142 & 4 \\
+validation & 301 & 301 & 1 & 18 & 11 \\
+test & 256 & 256 & 2 & 8 & 0 \\\bottomrule
+\end{tabular}
+\caption{Dataset after group-wise splitting (\code{stats.json}). Drone boxes are human annotations; bird, tree and building boxes are pseudo-labels. Drone box size ($\sqrt{\text{area}}$ relative to the image): median 0.538, 10th percentile 0.233, 0.8\% below 2\%.}
+\end{table}
+
+\begin{table}[H]\centering\small
+\begin{tabular}{ll}\toprule
+\textbf{Setting} & \textbf{Value} \\\midrule
+Model & YOLOv8n, COCO-pretrained \\
+Image size / batch & 320 px / 16 \\
+Epochs completed & 7 (wall-clock budget 0.42 h; mosaic off for the last 2) \\
+Training time & 25.7 min, CPU only (2 cores) \\
+Software & PyTorch 2.15, Ultralytics 8.4.235 \\\bottomrule
+\end{tabular}
+\caption{Training setup of this run.}
+\end{table}
+
+\subsection{Results}
+\begin{table}[H]\centering\small
+\begin{tabular}{lcccc}\toprule
+\textbf{Class} & \textbf{AP50} & \textbf{AP50-95} & \textbf{Precision} & \textbf{Recall} \\\midrule
+\textbf{drone} & \textbf{0.981} & \textbf{0.660} & \textbf{0.976} & \textbf{0.972} \\
+bird (2 boxes) & 0.500 & 0.288 & 1.000 & 0.000 \\
+tree (8 boxes) & 0.670 & 0.383 & 0.961 & 0.500 \\\midrule
+all classes present & 0.717 & 0.444 & & \\\bottomrule
+\end{tabular}
+\caption{Test split: 256 images never used for training or model selection.}
+\end{table}
+For the drone class the best F1 is 0.983, at confidence 0.45; this is the \code{conf} value for \code{config/params.yaml} with this model (the file's default is 0.35). On the validation split after the last epoch the drone class reached AP50 0.956 (precision 0.883, recall 0.940).
+
+\begin{figure}[H]\centering
+\includegraphics[width=\textwidth]{fig/training_curves.png}
+\caption{Training curves (validation metrics over all four classes, pulled down by the handful of bird, tree and building boxes).}
+\end{figure}
+\begin{figure}[H]\centering
+\begin{minipage}{0.49\textwidth}\centering\includegraphics[width=\textwidth]{fig/test_BoxPR_curve.png}\end{minipage}
+\begin{minipage}{0.49\textwidth}\centering\includegraphics[width=\textwidth]{fig/test_confusion_matrix_normalized.png}\end{minipage}
+\caption{Test split: precision--recall curve (left) and normalised confusion matrix (right).}
+\end{figure}
+\begin{figure}[H]\centering
+\includegraphics[width=0.85\textwidth]{fig/test_val_batch0_pred.jpg}
+\caption{Detections on test images.}
+\end{figure}
+
+\subsection{Analysis}
+\begin{itemize}
+\item \textbf{The target class is detected reliably on this data:} 97.6\% of drone detections are correct and 97.2\% of drones are found after 7 epochs at 320 px on a CPU, so fine-tuning a COCO-pretrained YOLOv8n gives a usable drone detector.
+\item \textbf{The all-class mAP50 of 0.717 is lower only because of the other classes:} the test split has 2 bird boxes, 8 tree boxes and no building box, all pseudo-labels; the bird AP50 of 0.500 at recall 0 comes from just two boxes.
+\item \textbf{Far range is not yet measured:} only one test drone is below 3\% of the image side, so small-drone recall could not be estimated. Drone-Net is mostly close, ground-to-air photography; the air-to-air case of Part 2 is under-represented.
+\end{itemize}
+
+%============================================================================= 12
+\section{Limitations}
+\begin{itemize}
+  \item \textbf{Simulation:} point-mass chaser (tilt is only computed), a free gimbal with zero latency, and a target that flies through buildings.
+  \item \textbf{Filter:} conservative (mean NIS 0.29--1.27, against an ideal of 3).
+  \item \textbf{High speed:} at $6$--$8\times$ stand-off error is about 2~m, set by the chaser's acceleration limit.
+  \item \textbf{Hardware package:} not yet run in Gazebo or in flight; the LiDAR blocks are implemented as tested functions but not yet connected.
+  \item \textbf{Q-learning:} untrained, so it currently has no measurable effect.
+  \item \textbf{Detector:} trained and tested on public data only (no score yet on the team's recordings), with few small, distant drones, pseudo-labelled bird/tree/building boxes in small numbers, and a short CPU run at 320 px instead of 960 px and about 60 epochs on a GPU.
+\end{itemize}
+
+%============================================================================= 13
+\section{Conclusion}
+\begin{itemize}
+  \item The audit found that the BTP-1 tracker's filter was fed ground truth and that its camera geometry was wrong; v3 removes every ground-truth input from the control loop.
+  \item v3's geometry is verified against PyBullet's own projection: reconstruction error 0.8--8.0 cm at 1--10 m, and the on-axis detection range of the simulated camera is 7 m.
+  \item Camera-only, v3 keeps the target in view $\ge 98.6\%$ of the time at every speed up to $8\times$ and never loses it up to $4\times$, with 0.02--0.36 m stand-off RMS; at $1\times$ it beats v2 (0.43 m, 18\% visible) even though v2's filter was given the true position.
+  \item Lead pursuit cuts stand-off error by about $3\times$; at low altitude the full recovery chain re-acquires the target after every occlusion without collisions.
+  \item The BTP-2 hardware design (camera, depth, Jetson Orin Nano, PX4) is implemented as the \code{drone\_chase} ROS 2 package. With latency compensation it holds 0.12--0.21 m stand-off error at 50--250 ms latency in closed loop.
+  \item The detector training pipeline is implemented in \code{drone\_chase/training} and runs on Kaggle; a YOLOv8n trained with it on public data reaches drone AP50 0.981 (precision 0.976, recall 0.972) on a held-out test split.
+  \item Next steps: fine-tune the detector on the team's recordings with reviewed labels and a held-out session, add air-to-air data for far range, then SITL validation and flight tests.
+\end{itemize}
+
+%============================================================================= 14
+\section{Contributions}
+The project work was divided equally among four team members. Each member contributed approximately 25\% of the total effort across design, implementation, testing, and documentation. Primary responsibilities in BTP-1 (the legacy tracker \code{drone\_tracker\_mpc.py}):
+\begin{table}[H]\centering\small
+\begin{tabularx}{\textwidth}{lX}\toprule
+\textbf{Member} & \textbf{Primary Responsibilities} \\\midrule
+Shivam & MPC trajectory planner design and CasADi implementation (cost function, constraints, sqpmethod solver migration), overall system integration, simulation parameter tuning and BTP report documentation. \\
+Khwaish & Perception pipeline: VIO estimator (ORB feature extraction, Essential matrix recovery, confidence estimation), OpenCV vision detector and onboard camera system. \\
+Kushal & EKF state estimator, sensor noise model, wind disturbance model (Ornstein-Uhlenbeck), inference latency simulation, and telemetry/plotting framework. \\
+Hiten & Obstacle environment design (URDF creation, placement), LOS checker, PID controller integration, GUI debug features. \\\bottomrule
+\end{tabularx}
+\end{table}
+All members participated in code reviews, debugging sessions, and the design of the BTP-2 hardware deployment pipeline.
+
+\subsection*{Acknowledgments}
+We thank our advisor, Prof.\ Harikumar Kandath, and the developers of PyBullet, gym-pybullet-drones, PX4, ROS 2 and Ultralytics YOLO for the open-source tools that made this project possible.
+
+%============================================================================= 15
+\section{Bibliography}
+\begin{itemize}
+\item Erwin Coumans and Yunfei Bai (2023) PyBullet Quickstart Guide. \url{https://docs.google.com/document/d/10sXEhzFRSnvFcl3XxNGhnD4N2SedqwdAvK3dsihxVUA/edit}
+\item Jacopo Panerati et al.\ (2021) Learning to Fly -- a Gym Environment with PyBullet Physics for Reinforcement Learning of Multi-agent Quadcopter Control. \url{https://arxiv.org/abs/2103.02142}
+\item Yaakov Bar-Shalom, X.\ Rong Li and Thiagalingam Kirubarajan (2001) Estimation with Applications to Tracking and Navigation. Wiley.
+\item Glenn Jocher, Ayush Chaurasia and Jing Qiu (2023) Ultralytics YOLOv8. \url{https://github.com/ultralytics/ultralytics}
+\item PX4 Autopilot User Guide: ROS 2 and Offboard mode. \url{https://docs.px4.io/main/en/ros2/}
+\item Wei Xu, Yixi Cai, Dongjiao He, Jiarong Lin and Fu Zhang (2022) FAST-LIO2: Fast Direct LiDAR-Inertial Odometry. \url{https://arxiv.org/abs/2107.06829}
+\item Carlos Luis and J\'er\^ome Le Ny (2016) Design of a Trajectory Tracking Controller for a Nanoquadcopter. \url{https://arxiv.org/abs/1608.05786}
+\item Yunlong Song, Selim Naji, Elia Kaufmann, Antonio Loquercio and Davide Scaramuzza (2020) Flightmare: A Flexible Quadrotor Simulator. \url{https://arxiv.org/abs/2009.00563}
+\item Drone-Net: drone image dataset with YOLO annotations (GitHub, chuanenlin). \url{https://github.com/chuanenlin/drone-net}
+\item Alina Kuznetsova et al.\ (2020) The Open Images Dataset V4. IJCV. \url{https://storage.googleapis.com/openimages/web/index.html}
+\end{itemize}
+
+\subsection*{Codebase}
+\begin{itemize}
+\item Link to Codebase: \url{https://github.com/loser2208/BTP-1.git}
+\end{itemize}
+
+\end{document}
